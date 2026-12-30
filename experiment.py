@@ -5,8 +5,8 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import balanced_accuracy_score
 
-from fetch import PANEL, ZONE
-from models import SEED, predict, regime
+from fetch import DECEMBER, EXTRA, PANEL, ZONE
+from models import SEED, correct_spread, predict, regime
 
 COST = 0.50  # assumed round trip, EUR/MWh
 MWH = 0.25   # 1 MW over a quarter of an hour
@@ -32,19 +32,25 @@ def history(da):
     return np.stack(steps, axis=1)
 
 
-def positions(signal, ae, logit, days):
+def positions(signal, ae, logit, days, corrected):
     """All decisions for a delivery day are simultaneous, before either auction."""
     side = regime(signal)
     keep = np.where(side == ae, side, 0)
-    # Match the AE filter's daily long and short counts using forecast size alone.
+    # Match the filter's daily long and short counts for both ranking rules.
     groups = [days, side]
     quota = pd.Series(abs(keep)).groupby(groups).transform("sum")
-    rank = pd.Series(abs(signal)).groupby(groups).rank(method="first", ascending=False)
+
+    def ranked(forecast):
+        # The original forecast fixes direction. The alternative only reorders slots.
+        rank = pd.Series(side * forecast).groupby(groups).rank(method="first", ascending=False)
+        return np.where(rank <= quota, side, 0)
+
     return pd.DataFrame({
         "Threshold": side,
         "Logit filter": np.where(side == logit, side, 0),
         "3 AE filter": keep,
-        "Matched size": np.where(rank <= quota, side, 0),
+        "Matched size": ranked(signal),
+        "Ridge + AE errors": ranked(corrected),
         "3 AE alone": ae,
     })
 
@@ -78,18 +84,57 @@ def score(y, forecasts, valid, test):
         "validation_spread_rmse", "da_mae", "spread_mae", "da_rmse", "spread_rmse"])
 
 
+def compare(name, mask, contracts, forecasts, errors, corrected):
+    """Test both ranking rules at the daily exposure of the original filter."""
+    sample = contracts.loc[mask]
+    days = sample.index.tz_localize(None).normalize()
+    truth = sample.spread.to_numpy()
+    sensitivity = {}
+    for seed, mse in errors.items():
+        calls = mse[mask].argmin(axis=1) - 1
+        adjusted = corrected[seed][mask]
+        trades = positions(sample.signal.values, calls, sample.logit.values, days, adjusted)
+        summary, daily = settle(trades, truth, days, sample.fallback.values)
+        sensitivity[seed] = [balanced_accuracy_score(regime(truth), calls),
+                             summary.loc["3 AE filter", "trades"],
+                             *summary.net_eur[["3 AE filter", "Matched size", "Ridge + AE errors", "3 AE alone"]]]
+        if seed != SEED:
+            continue
+        if name == "test":
+            summary.to_csv(OUT / "strategies.csv", index_label="strategy", float_format="%.6f")
+            daily.to_csv(OUT / "daily.csv", index_label="date", float_format="%.6f")
+        ledger = trades.assign(da=sample.da.values, spread=truth, logit=sample.logit.values,
+                               ae=calls, corrected=adjusted, exit=np.where(sample.fallback, "IDA2", "IDA1"))
+        ledger[["down_mse", "flat_mse", "up_mse"]] = mse[mask]
+        for model, pred in forecasts.items():
+            ledger[model + " DA"], ledger[model + " spread"] = pred[mask].T
+        ledger.index = sample.index.tz_convert("UTC")
+        ledger.to_csv(f"runs/{name}.csv", float_format="%.8f")
+        print(name, "logit balanced accuracy", balanced_accuracy_score(regime(truth), sample.logit))
+        print(summary.round(2).to_string())
+
+    seeds = pd.DataFrame.from_dict(sensitivity, orient="index", columns=[
+        "balanced_accuracy", "trades", "filter_eur", "matched_eur", "corrected_eur", "standalone_eur"])
+    path = "seeds.csv" if name == "test" else "december.csv"
+    seeds.to_csv(OUT / path, index_label="seed", float_format="%.6f")
+    print(seeds.to_string())
+
+
 def run():
-    data = pd.read_csv(PANEL, index_col=0, parse_dates=True).tz_convert(ZONE)
+    data = pd.concat([pd.read_csv(p, index_col=0, parse_dates=True) for p in (PANEL, EXTRA)])
+    data = data.tz_convert(ZONE)
     days = data.index.tz_localize(None).normalize()
     x = history(data.da)
     exit_price = data.ida1.fillna(data.ida2)
     y = np.column_stack([data.da, (exit_price - data.da).round(2)])
     fit = (days < VALID - GAP) & np.isfinite(x).all(axis=(1, 2)) & exit_price.notna().values
     future = days >= VALID
-    forecasts, logit, ae = predict(x[fit | future], y[fit])
+    forecasts, logit, errors = predict(x[fit | future], y[fit])
     dates, actual = days[future], y[future]
-    valid, test = dates < TEST - GAP, dates >= TEST
-    if not np.isfinite(actual[valid | test]).all():
+    valid = dates < TEST - GAP
+    test = (dates >= TEST) & (dates < DECEMBER[0])
+    later = dates >= DECEMBER[0]
+    if not np.isfinite(actual[valid | test | later]).all():
         raise ValueError("Missing validation or test outcome")
 
     # Each price baseline also predicts a zero spread.
@@ -97,39 +142,21 @@ def run():
              for label, k in [("Yesterday", -1), ("Last week", 0)]}
     scores = score(actual, {**naive, **forecasts}, valid, test)
     winner = scores.loc[list(forecasts), "validation_spread_rmse"].idxmin()
-    signal = forecasts[winner][test, 1]
-    truth = actual[test, 1]
-    fallback = data.ida1[future].isna().values[test]
+    fallback = data.ida1[future].isna().values
     base = pd.DataFrame({name: regime(pred[test, 1]) for name, pred in forecasts.items()})
-    pnl, _ = settle(base, truth, dates[test], fallback)
+    pnl, _ = settle(base, actual[test, 1], dates[test], fallback[test])
     scores["threshold_net_eur"] = pnl.net_eur.reindex(scores.index, fill_value=0)
 
     OUT.mkdir(exist_ok=True)
     scores.to_csv(OUT / "forecasts.csv", index_label="model", float_format="%.6f")
-    sensitivity = {}
-    for seed, calls in ae.items():
-        trades = positions(signal, calls[test], logit[test], dates[test])
-        summary, daily = settle(trades, truth, dates[test], fallback)
-        sensitivity[seed] = [balanced_accuracy_score(regime(truth), calls[test]),
-                             *summary.net_eur[["3 AE filter", "Matched size", "3 AE alone"]]]
-        if seed == SEED:
-            summary.to_csv(OUT / "strategies.csv", index_label="strategy", float_format="%.6f")
-            daily.to_csv(OUT / "daily.csv", index_label="date", float_format="%.6f")
-            ledger = trades.assign(da=actual[test, 0], spread=truth, logit=logit[test], ae=calls[test])
-            print(scores.round(3).to_string(), "\nSelected", winner, "\n", summary.round(2).to_string())
-    seeds = pd.DataFrame.from_dict(sensitivity, orient="index", columns=[
-        "balanced_accuracy", "filter_eur", "matched_eur", "standalone_eur"])
-    seeds.to_csv(OUT / "seeds.csv", index_label="seed", float_format="%.6f")
-    print("Logit balanced accuracy", balanced_accuracy_score(regime(truth), logit[test]))
-    print(seeds)
-
-    # Keep a local audit trail for every test contract.
-    ledger["exit"] = np.where(fallback, "IDA2", "IDA1")
-    for model, pred in forecasts.items():
-        ledger[model + " DA"], ledger[model + " spread"] = pred[test].T
-    ledger.index = data.index[future][test].tz_convert("UTC")
+    print(scores.round(3).to_string(), "\nSelected", winner)
+    signal = forecasts[winner][:, 1]
+    corrected = {s: correct_spread(e, signal, valid, actual[valid, 1]) for s, e in errors.items()}
+    contracts = pd.DataFrame(dict(da=actual[:, 0], spread=actual[:, 1], signal=signal,
+                                  logit=logit, fallback=fallback), index=data.index[future])
     Path("runs").mkdir(exist_ok=True)
-    ledger.to_csv("runs/test.csv", float_format="%.6f")
+    for name, mask in [("test", test), ("december", later)]:
+        compare(name, mask, contracts, forecasts, errors, corrected)
 
 
 if __name__ == "__main__":

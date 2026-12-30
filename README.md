@@ -1,38 +1,56 @@
 # Power forecasting and auction arbitrage in Spain
 
-**Can three autoencoders pick better trades than a simple forecast ranking?** I tested this on 11,716 quarter-hour electricity contracts from August to November 2026. Both strategies bought and sold the same volumes each day. The autoencoders earned **€977** in simulation, against **€1,005** for the ranking.
+**Can three autoencoders improve the choice of delivery slots?** From August to November 2026, the filter earned €977.19 in simulation. Ranking Ridge forecasts at the same daily buy and sell volumes earned €1,004.73. The order reversed over the following four weeks, when both rules lost money.
 
-![Cumulative net P&L in the Spanish power market. The autoencoder filter trailed the matched ranking in all five runs.](results/selection.png)
+![Simulated cumulative net P&L. The filter trailed Ridge by €208.49 on 10 November and finished €27.54 behind.](results/selection.png)
 
 ## From a forecast to a trade
 
-At 10:00 Madrid time on the day before delivery, each model forecasts the day-ahead price (DA) and the spread between auctions for every quarter-hour. The spread is the exit price minus DA. The simulated exit uses the price at the first intraday auction (IDA1) and uses IDA2 when the IDA1 quote is missing.
+At 10:00 Madrid time on the day before delivery, each model forecasts the day-ahead price (DA) and the spread for each quarter-hour. The spread is the exit price minus DA. The simulation uses the first intraday auction (IDA1) for the exit, with IDA2 as a proxy when the IDA1 quote is missing.
 
-- **Above +€2/MWh**, buy 1 MW day-ahead and sell it intraday.
-- **Below −€2/MWh**, sell 1 MW day-ahead and buy it back intraday.
-- **From −€2 to +€2/MWh inclusive**, stay flat.
+A forecast above +€2/MWh triggers a 1 MW day-ahead purchase followed by an intraday sale. Below −€2/MWh the trade runs in reverse. Otherwise the strategy stays flat. Each trade delivers 0.25 MWh and incurs an assumed €0.50/MWh round-trip cost.
 
-A quarter-hour at 1 MW delivers 0.25 MWh. With an assumed round-trip cost of €0.50/MWh, buying at €60 and selling at €68 earns **€1.875**. The threshold and cost are fixed research assumptions.
+## Which trades does the filter reject?
 
-## Three regimes, three autoencoders
+Each [autoencoder](models.py) learns to reconstruct seven days of price features and calendar inputs from one historical spread class, **down**, **flat** or **up**, using the same €2 band. The lowest reconstruction error sets the predicted class. The filter accepts a Ridge trade when the two directions agree. [Corizzo et al. (2023), equation 8](https://doi.org/10.1007/s11280-023-01192-w), describe this classification principle in another field.
 
-I label historical spreads **down**, **flat** or **up** using the same €2 band. Each [autoencoder](models.py) learns to reconstruct seven days of price features and calendar inputs from one class. At prediction time, the smallest reconstruction error wins. The filter keeps a Ridge trade only when the predicted regime agrees with the forecast direction.
+**Reconstruction and trading reward different things.** An error near zero means the network can reproduce the inputs. The loss gives no extra reward for anticipating an unusually profitable spread. In the main run, pairwise correlations between the three reconstruction errors ranged from 0.84 to 0.92. The classifier correctly identified 30.6% of realised upward regimes.
 
-This is supervised classification through reconstruction. [Corizzo et al. (2023), equation 8](https://doi.org/10.1007/s11280-023-01192-w), describe the principle in a different field. The experiment here asks whether it helps choose *which delivery slots to trade*.
+| Ridge candidates, Aug–Nov, seed 42 | Trades | Profitable | Mean win | Mean loss | Mean net |
+|---|---:|---:|---:|---:|---:|
+| Accepted | 2,416 | 56.1% | 10.06 | −9.33 | 1.62 |
+| Rejected | 4,808 | 48.0% | 13.45 | −6.04 | 3.35 |
 
-For each day and direction, the control takes the same number of trades as the filter and picks the largest absolute Ridge forecasts. This holds energy volume fixed. The timing and risk can still differ.
+All payoffs are in €/MWh after costs. The rejected trades show what would have happened had we executed them. They won less often but had larger gains and smaller losses. The mean Spanish DA price also moved from €54.76/MWh in training to €148.89/MWh in testing, so the networks faced a different price distribution.
+
+**Matching daily volume isolates the choice of delivery slots.** For each day and direction, the benchmark takes the filter’s trade count and chooses the largest absolute Ridge forecasts. The rules shared 1,512 trades. On the 904 remaining slots per rule, the filter gained €228.82 relative to Ridge on sales and gave up €256.36 on purchases. That leaves a €27.54 shortfall, smaller than the €170.21 relative loss on 10 November alone.
+
+## Using reconstruction errors to adjust the spread forecast
+
+The adjusted rule keeps information from all three errors. It takes their logs, subtracts the mean log error for each contract and fits a Ridge regression to the original forecast residuals on 1 June–22 July. This gives a correction in €/MWh. The rule reranks existing candidates by the corrected spread in the proposed trade direction. All three methods retain the filter’s original daily buy and sell counts.
+
+![Five runs at matched volumes. The table shows net euros. The plot compares each rule with Ridge in euros per MWh.](results/sensitivity.png)
+
+- **[August–November](results/seeds.csv)** motivated the adjustment. It changed only 42 of the ranking’s 2,416 choices in run 42. The adjusted rule earned €1,000.42, still €4.31 behind Ridge.
+- **[1–28 December](results/december.csv)** was a separate check with frozen models. Run 42 selected 601 day-ahead sales and no purchases. The original filter lost €122.19, the adjusted rule lost €286.49 and Ridge lost €311.08. The adjustment beat Ridge in four of five runs but beat the original filter in only two.
+
+The seeds change training examples and initial weights on the same market dates. Four weeks of new data cannot establish a lasting advantage. A stronger test would estimate the net payoff of purchases and sales separately, refit on rolling windows and allow the model to abstain.
+
+<details>
+<summary>Strategy results and execution limits, August–November 2026</summary>
 
 | Trading rule | Trades | MWh | Net P&L | Net €/MWh | Max daily drawdown |
 |---|---:|---:|---:|---:|---:|
 | Ridge threshold | 7,224 | 1,806 | €5,004 | 2.77 | €458 |
 | Ridge + logistic filter | 3,680 | 920 | €2,186 | 2.38 | €423 |
 | Ridge + three autoencoders | 2,416 | 604 | €977 | 1.62 | €765 |
-| Forecast ranking at matched volume | 2,416 | 604 | €1,005 | 1.66 | €719 |
+| Ridge ranking at matched volume | 2,416 | 604 | €1,005 | 1.66 | €719 |
+| Adjusted ranking | 2,416 | 604 | €1,000 | 1.66 | €727 |
 | Three autoencoders alone | 7,217 | 1,804.25 | −€1,113 | −0.62 | €2,175 |
 
-With seed 42 the ranking led by €27.54. Across [five seeds](results/seeds.csv), its lead ranged from €28 to €451. The seeds vary the autoencoder training samples and initialization on the same test period. Balanced accuracy was 36.0% for the three autoencoders and 37.9% for logistic regression in the main run.
+Balanced accuracy was 36.0% for the three autoencoders and 37.9% for logistic regression in run 42. The [backtest](experiment.py) assumes full fills at clearing prices. On 17 test days the IDA2 proxy contributed €1,100 of the unfiltered Ridge rule’s €5,004. A missing quote alone cannot establish that this exit was available. Liquidity, market impact and imbalance costs remain unmodelled. [Daily P&L](results/daily.csv) · [Costs and drawdowns](results/strategies.csv)
 
-**Execution limits.** The [backtest](experiment.py) assumes full fills at clearing prices. On 17 test days the IDA2 proxy contributed €1,100 of the Ridge rule’s €5,004. A missing quote alone cannot establish that this exit was available. Liquidity, market impact and imbalance costs remain unmodelled. [Daily P&L](results/daily.csv) · [Costs and drawdowns](results/strategies.csv)
+</details>
 
 ## Forecast accuracy
 
@@ -63,20 +81,21 @@ python experiment.py
 python plot.py
 ```
 
-The [compressed CSV](data/omie.csv.gz) is included. The run writes the tables and figure under `results/` and the individual forecasts, positions and exits to `runs/test.csv`. To rebuild the CSV from OMIE, run `python fetch.py`. The [tests](test_experiment.py) verify the decompressed file digest.
+Both [the original panel](data/omie.csv.gz) and [the December extension](data/december.csv.gz) are included. Run `python plot.py` alone to redraw the exhibits. The experiment saves summary tables in `results/` and contract-level forecasts, reconstruction errors, positions and exits in `runs/test.csv` and `runs/december.csv`. To rebuild both panels from OMIE, run `python fetch.py`. The [tests](test_experiment.py) verify their decompressed digests.
 
 <details>
 <summary>Data sources and chronological split</summary>
 
-[OMIE day-ahead](https://www.omie.es/en/file-access-list?realdir=marginalpdbc) and [intraday](https://www.omie.es/en/file-access-list?realdir=marginalpibc) archives supply 40,900 quarter-hours from 1 October 2025 to 30 November 2026. The [collector](fetch.py) takes the Spanish price in column six from 1,276 files. The panel retains zero and negative prices. UTC delivery times distinguish repeated local slots. [File specification](https://www.omie.es/sites/default/files/2025-09/formato_ficheros_inf_pub_137_1.pdf) · [Auction schedule](https://www.omie.es/sites/default/files/2026-09/r_market-rules_en_2026.pdf#page=200) · [OMIE terms](https://www.omie.es/en/legal-warning)
+[OMIE day-ahead](https://www.omie.es/en/file-access-list?realdir=marginalpdbc) and [intraday](https://www.omie.es/en/file-access-list?realdir=marginalpibc) archives supply 40,900 quarter-hours from 1 October 2025 to 30 November 2026 and 2,688 more in December. The [collector](fetch.py) takes the Spanish price in column six from 1,276 original files and 84 additional files. The panel retains zero and negative prices. UTC delivery times distinguish repeated local slots. [File specification](https://www.omie.es/sites/default/files/2025-09/formato_ficheros_inf_pub_137_1.pdf) · [Auction schedule](https://www.omie.es/sites/default/files/2026-09/r_market-rules_en_2026.pdf#page=200) · [OMIE terms](https://www.omie.es/en/legal-warning)
 
 | Madrid delivery dates | Purpose | Usable quarters |
 |---|---|---:|
 | 8 Oct 2025 – 22 May 2026 | Fit models and scalers | 21,696 |
-| 1 Jun – 22 Jul 2026 | Select the spread forecaster | 4,992 |
+| 1 Jun – 22 Jul 2026 | Select the forecaster and fit the adjustment | 4,992 |
 | 1 Aug – 30 Nov 2026 | Evaluate with frozen weights | 11,716 |
+| 1–28 Dec 2026 | Check the adjustment on new dates | 2,688 |
 
-Nine dates separate each split to allow for archive publication delays. The first seven dates provide history. IDA1 prices are missing on 45 dates and IDA2 on four. Both are missing on 16 April 2026, so that day supplies no training labels.
+Nine dates precede validation and the original test as buffers for archive publication delays. No model is refit at the December boundary. The first seven dates provide history. IDA1 prices are missing on 45 original dates and one December date. IDA2 is missing on four original dates. Both are missing on 16 April 2026, so that day supplies no training labels.
 
 Inputs use only the last seven DA curves and the target calendar. Each lag supplies the same local slot, daily mean, minimum and maximum. Historical repeated slots are averaged and a missing spring slot uses the last available quarter. Predictions retain all 92, 96 or 100 delivery periods. Intraday prices enter the outcome only.
 

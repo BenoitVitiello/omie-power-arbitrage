@@ -10,10 +10,12 @@ import numpy as np
 import pandas as pd
 
 DAYS = pd.date_range("2025-10-01", "2026-11-30")
+DECEMBER = pd.date_range("2026-12-01", "2026-12-28")
 ZONE = "Europe/Madrid"
 URL = "https://www.omie.es/en/file-download?parents={}&filename={}"
 CACHE = Path("data/raw")
 PANEL = Path("data/omie.csv.gz")
+EXTRA = Path("data/december.csv.gz")
 # Pin the versions in the OMIE file listings for this sample.
 DA_REVISIONS = {"20251030": 3, "20251127": 2}
 ABSENT_IDA1 = {"20260317", "20260812"}
@@ -66,13 +68,18 @@ def fetch(date):
     }, index=index.tz_convert("UTC"))
 
 
-if __name__ == "__main__":
+def build(dates, path):
     CACHE.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(4) as pool:
-        data = pd.concat(pool.map(fetch, DAYS))
+        data = pd.concat(pool.map(fetch, dates))
     data.index.name = "delivery_utc"
     csv = data.to_csv(float_format="%.2f", lineterminator="\n").encode()
-    PANEL.write_bytes(compress(csv, mtime=0))
+    path.write_bytes(compress(csv, mtime=0))
     print(f"{len(data):,} periods. Missing prices per auction")
     print(data.isna().sum())
     print("CSV SHA-256", sha256(csv).hexdigest())
+
+
+if __name__ == "__main__":
+    build(DAYS, PANEL)
+    build(DECEMBER, EXTRA)

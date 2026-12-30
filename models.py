@@ -54,7 +54,15 @@ def specialists(x, labels, future, seed):
         train(net, inputs, inputs, epochs=25)
         rebuilt = net(torch.Tensor(future)).detach().numpy()
         errors.append(np.mean((rebuilt - future) ** 2, axis=1))
-    return np.argmin(errors, axis=0) - 1
+    return np.column_stack(errors)
+
+
+def correct_spread(errors, forecast, valid, observed):
+    """Learn a spread correction using only the supplied validation outcomes."""
+    log_error = np.log(np.maximum(errors, 1e-12))
+    relative = log_error - log_error.mean(axis=1, keepdims=True)
+    model = Ridge(alpha=100).fit(relative[valid], observed - forecast[valid])
+    return forecast + model.predict(relative)
 
 
 def predict(history, y):
@@ -86,5 +94,5 @@ def predict(history, y):
 
     labels = regime(y[:, 1])
     logit = LogisticRegression(class_weight="balanced", max_iter=500).fit(past, labels)
-    ae = {s: specialists(past, labels, future, s) for s in range(SEED, SEED + 5)}
-    return forecasts, logit.predict(future), ae
+    errors = {s: specialists(past, labels, future, s) for s in range(SEED, SEED + 5)}
+    return forecasts, logit.predict(future), errors
