@@ -4,3 +4,4 @@ data/raw/
 runs/
 .DS_Store
 Icon?
+.ipynb_checkpoints/
